@@ -1,0 +1,110 @@
+# transcribe_basic.py
+import numpy as np
+import soundfile as sf
+import librosa
+import crepe
+import math
+
+# Guitar tuning and mapping helpers
+STANDARD_TUNING = ['E2','A2','D3','G3','B3','E4']  # low->high
+NOTE_TO_MIDI = {n: i for i,n in enumerate([])}  # we'll build function to map names
+
+# helper functions
+NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B']
+def freq_to_midi(f):
+    return 69 + 12 * math.log2(f/440.0) if f>0 else None
+
+def midi_to_note_name(m):
+    n = int(round(m)) % 12
+    octave = (int(round(m)) // 12) - 1
+    return f"{NOTE_NAMES[n]}{octave}"
+
+# mapping pitch to string/fret
+# standard tuning midi for strings low->high
+def string_base_midis():
+    base = []
+    tuning = ['E2','A2','D3','G3','B3','E4']
+    note_to_midi = {name+str(o): i for i,name in enumerate(NOTE_NAMES) for o in range(-1,10)}
+    # simpler: calculate midi via freq
+    note_map = {}
+    # we'll approximate using midi number formula
+    import re
+    base = []
+    tuning_freqs = {'E2':82.4069,'A2':110.0,'D3':146.832,'G3':196.0,'B3':246.942,'E4':329.628}
+    for t in tuning:
+        m = freq_to_midi(tuning_freqs[t])
+        base.append(m)
+    return base  # floats
+
+STRING_BASE_MIDIS = string_base_midis()
+
+def best_string_fret_for_midi(midi_note):
+    # return (string_index, fret) minimizing fret >=0 and fret<=24 and small fret number
+    best = None
+    for s_idx, base_m in enumerate(STRING_BASE_MIDIS):
+        fret = round(midi_note - base_m)
+        if 0 <= fret <= 24:
+            # prefer lower fret, and lower string index? score by abs and fret
+            score = abs(fret) + 0.1*s_idx
+            if best is None or score < best[0]:
+                best = (score, s_idx, int(fret))
+    if best:
+        return best[1], best[2]
+    else:
+        # fallback: choose string with min absolute fret (allow negatives)
+        diffs = [(abs(round(midi_note - base_m)), s_idx, int(round(midi_note - base_m))) for s_idx, base_m in enumerate(STRING_BASE_MIDIS)]
+        diffs.sort()
+        s_idx, fret = diffs[0][1], diffs[0][2]
+        return s_idx, fret
+
+# Main: load audio and run CREPE
+def transcribe_audio_to_tab(wav_path, sr=16000, step_size=10):
+    audio, sr = librosa.load(wav_path, sr=sr, mono=True)
+    # use crepe; returns predictions at specified step size ms
+    time, frequency, confidence, activation = crepe.predict(audio, sr, viterbi=True, step_size=step_size, verbose=0)
+    # Build simple note events by thresholding confidence and detecting onsets where freq changes
+    notes = []
+    cur = None
+    for t, f, c in zip(time, frequency, confidence):
+        if c < 0.25 or f==0:
+            if cur:
+                notes.append(cur)
+                cur = None
+            continue
+        midi = freq_to_midi(f)
+        if cur is None:
+            cur = {'start': t, 'end': t+step_size/1000.0, 'midi': midi, 'conf': c}
+        else:
+            # if midi within 0.5 semitone, extend
+            if abs(cur['midi'] - midi) < 0.6:
+                cur['end'] = t+step_size/1000.0
+                cur['midi'] = (cur['midi']+midi)/2
+                cur['conf'] = max(cur['conf'], c)
+            else:
+                notes.append(cur)
+                cur = {'start': t, 'end': t+step_size/1000.0, 'midi': midi, 'conf': c}
+    if cur:
+        notes.append(cur)
+
+    # Map to string/fret
+    tab_events = []
+    for n in notes:
+        midi_round = round(n['midi'])
+        s_idx, fret = best_string_fret_for_midi(midi_round)
+        tab_events.append({
+            'start': n['start'],
+            'end': n['end'],
+            'note': midi_to_note_name(n['midi']),
+            'midi': midi_round,
+            'string': 6 - s_idx,   # human-friendly string number (1=high E)
+            'fret': fret,
+            'conf': n['conf']
+        })
+    return tab_events
+
+if __name__ == "__main__":
+    import sys
+    wav = sys.argv[1]
+    events = transcribe_audio_to_tab(wav)
+    for e in events[:200]:
+        print(f"{e['start']:.3f}-{e['end']:.3f}s | string {e['string']} fret {e['fret']} | {e['note']} conf {e['conf']:.2f}")
